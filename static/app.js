@@ -10,7 +10,7 @@ function readSavedJson(key, fallback) {
 
 const savedView = readSavedJson("linemap:view", null);
 const savedState = readSavedJson("linemap:state", {});
-const UI_BUILD_VERSION = "2026-11-01-long-route-filter-v2";
+const UI_BUILD_VERSION = "2026-11-25-maintenance-fix";
 const BASEMAP_STYLES = {
   liberty: "https://tiles.openfreemap.org/styles/liberty",
   bright: "https://tiles.openfreemap.org/styles/bright",
@@ -180,9 +180,18 @@ const gtfsUploadProgressWrap = document.getElementById("gtfsUploadProgressWrap")
 const gtfsUploadProgressBar = document.getElementById("gtfsUploadProgressBar");
 const gtfsUploadProgressText = document.getElementById("gtfsUploadProgressText");
 let debugOverlay = null;
-const vehicleMarkers = new Map();
+let stopConnectionGeometryByRouteId = new Map();
+let stopPropertiesById = new Map();
 const debugEnabled = new URLSearchParams(window.location.search).get("debug") === "1";
 let loadedServiceDate = new Date().toDateString();
+
+function debounce(fn, delay = 150) {
+  let timer = null;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), delay);
+  };
+}
 
 if (appVersion) {
   appVersion.textContent = `Version: ${UI_BUILD_VERSION}`;
@@ -203,6 +212,7 @@ function ensureDebugOverlay() {
 }
 
 function updateDebugOverlay() {
+  if (!debugEnabled) return;
   const node = ensureDebugOverlay();
   const lines = [
     "Debug Overlay",
@@ -351,33 +361,47 @@ function renderRtStatus(status) {
 }
 
 function saveUiState() {
-  localStorage.setItem(
-    "linemap:state",
-    JSON.stringify({
-      visibleRouteIds: Array.from(state.visibleRouteIds),
-      visibleRawRouteIds: Array.from(state.visibleRawRouteIds),
-      showStops: state.showStops,
-      showStopConnections: state.showStopConnections,
-      showTodayStopConnections: state.showTodayStopConnections,
-      showTodayStops: state.showTodayStops,
-      showStopConnectionIds: state.showStopConnectionIds,
-      hideLongStopConnections: state.hideLongStopConnections,
-      maxStopSpacingKm: state.maxStopSpacingKm,
-      hideLongStopStations: state.hideLongStopStations,
-      hideLongRouteVehicles: state.hideLongRouteVehicles,
-      showVehicles: state.showVehicles,
-      showStopRouteIds: state.showStopRouteIds,
-      showStopTimeSeconds: state.showStopTimeSeconds,
-      showVehicleIds: state.showVehicleIds,
-      showVehicleBearing: state.showVehicleBearing,
-      showVehicleArrow: state.showVehicleArrow,
-      showEstimatedBearing: state.showEstimatedBearing,
-      mergeRoundTrip: state.mergeRoundTrip,
-      mergeColorSide: state.mergeColorSide,
-      stopConnectionsLineWidth: state.stopConnectionsLineWidth,
-      baseMapStyle: state.baseMapStyle,
-    }),
-  );
+  try {
+    if (state.rawRouteCatalog.length > 0) {
+      const knownRouteIds = new Set(
+        state.rawRouteCatalog.map((route) => normalizeRouteId(route.route_id)),
+      );
+      for (const routeId of Array.from(state.visibleRawRouteIds)) {
+        if (!knownRouteIds.has(normalizeRouteId(routeId))) {
+          state.visibleRawRouteIds.delete(routeId);
+        }
+      }
+    }
+    localStorage.setItem(
+      "linemap:state",
+      JSON.stringify({
+        visibleRouteIds: Array.from(state.visibleRouteIds),
+        visibleRawRouteIds: Array.from(state.visibleRawRouteIds),
+        showStops: state.showStops,
+        showStopConnections: state.showStopConnections,
+        showTodayStopConnections: state.showTodayStopConnections,
+        showTodayStops: state.showTodayStops,
+        showStopConnectionIds: state.showStopConnectionIds,
+        hideLongStopConnections: state.hideLongStopConnections,
+        maxStopSpacingKm: state.maxStopSpacingKm,
+        hideLongStopStations: state.hideLongStopStations,
+        hideLongRouteVehicles: state.hideLongRouteVehicles,
+        showVehicles: state.showVehicles,
+        showStopRouteIds: state.showStopRouteIds,
+        showStopTimeSeconds: state.showStopTimeSeconds,
+        showVehicleIds: state.showVehicleIds,
+        showVehicleBearing: state.showVehicleBearing,
+        showVehicleArrow: state.showVehicleArrow,
+        showEstimatedBearing: state.showEstimatedBearing,
+        mergeRoundTrip: state.mergeRoundTrip,
+        mergeColorSide: state.mergeColorSide,
+        stopConnectionsLineWidth: state.stopConnectionsLineWidth,
+        baseMapStyle: state.baseMapStyle,
+      }),
+    );
+  } catch (error) {
+    console.warn("UI状態の保存に失敗しました", error);
+  }
 }
 
 function clampStopConnectionsLineWidth(value) {
@@ -471,7 +495,6 @@ function syncSourcesData() {
   map.getSource("stops")?.setData(state.stops);
   map.getSource("stop-connections")?.setData(state.stopConnections);
   map.getSource("vehicles")?.setData(state.vehicles);
-  syncVehicleMarkers();
 }
 
 function getVehicleDisplayColor(value) {
@@ -601,55 +624,6 @@ function renderVehicleSearchResults(results) {
   });
 }
 
-function syncVehicleMarkers() {
-  const activeIds = new Set();
-  for (const [index, feature] of (state.vehicles.features || []).entries()) {
-    const coordinates = feature?.geometry?.coordinates;
-    if (!Array.isArray(coordinates) || coordinates.length < 2) continue;
-    const longitude = Number(coordinates[0]);
-    const latitude = Number(coordinates[1]);
-    if (!Number.isFinite(longitude) || !Number.isFinite(latitude)) continue;
-
-    const properties = feature.properties || {};
-    const markerId = String(properties.vehicle_id || feature.id || `vehicle-${index}`);
-    activeIds.add(markerId);
-    try {
-      let marker = vehicleMarkers.get(markerId);
-      if (!marker) {
-        const element = document.createElement("span");
-        element.className = "vehicle-marker";
-        element.setAttribute("aria-label", `車両 ${markerId}`);
-        element.title = `車両: ${markerId}`;
-        element.addEventListener("click", (event) => {
-          event.stopPropagation();
-          showVehiclePopup(element._vehicleCoordinates, element._vehicleProperties);
-        });
-        marker = new maplibregl.Marker({ element, anchor: "center" });
-        marker.setLngLat({ lng: longitude, lat: latitude });
-        marker.addTo(map);
-        vehicleMarkers.set(markerId, marker);
-      } else {
-        marker.setLngLat({ lng: longitude, lat: latitude });
-      }
-      const hasDir = (properties.has_bearing === true) ||
-        (state.showEstimatedBearing && properties.estimated_bearing !== null && properties.estimated_bearing !== undefined);
-      marker.getElement().style.backgroundColor = properties.vehicle_color || "#e4572e";
-      marker.getElement()._vehicleCoordinates = [longitude, latitude];
-      marker.getElement()._vehicleProperties = properties;
-      marker.getElement().hidden = !state.showVehicles || (state.showVehicleArrow && hasDir);
-    } catch (error) {
-      console.warn("車両Markerの描画をスキップしました", { markerId, longitude, latitude, error });
-    }
-  }
-
-  for (const markerId of Array.from(vehicleMarkers.keys())) {
-    if (!activeIds.has(markerId)) {
-      vehicleMarkers.get(markerId)?.remove();
-      vehicleMarkers.delete(markerId);
-    }
-  }
-}
-
 function focusMapOnVehicles() {
   if (state.hasFocusedVehicles) return;
   const coordinates = (state.vehicles.features || [])
@@ -713,13 +687,7 @@ function applyLayerVisibility() {
       : 0.95;
     map.setPaintProperty("vehicles-circle", "circle-opacity", circleOpacity);
   }
-  for (const marker of vehicleMarkers.values()) {
-    const props = marker.getElement()._vehicleProperties || {};
-    const hasDir = props.has_bearing === true ||
-      (state.showEstimatedBearing && props.estimated_bearing !== null && props.estimated_bearing !== undefined);
-    marker.getElement().hidden = !state.showVehicles || (state.showVehicleArrow && hasDir);
-  }
-    updateDebugOverlay();
+  updateDebugOverlay();
 }
 
 function syncDisplayControls() {
@@ -1075,15 +1043,6 @@ function normalizeRouteId(value) {
   return String(value ?? "").trim();
 }
 
-function routeBaseId(value) {
-  const s = normalizeRouteId(value);
-  const colonIdx = s.indexOf(":");
-  const rest = colonIdx >= 0 ? s.slice(colonIdx + 1) : s;
-  const us = rest.indexOf("_");
-  const base = us >= 0 ? rest.slice(0, us) : rest;
-  return colonIdx >= 0 ? s.slice(0, colonIdx + 1) + base : base;
-}
-
 function isLoopLine(line) {
   if (!Array.isArray(line) || line.length < 3) return false;
   const first = line[0], last = line[line.length - 1];
@@ -1112,15 +1071,41 @@ function loopOrientationGeometry(geometry) {
   return loopOrientationLine(line);
 }
 
+function rebuildStopConnectionGeometryIndex() {
+  stopConnectionGeometryByRouteId = new Map();
+  for (const feature of state.rawStopConnections.features || []) {
+    const routeId = normalizeRouteId(feature?.properties?.route_id);
+    if (routeId && !stopConnectionGeometryByRouteId.has(routeId)) {
+      stopConnectionGeometryByRouteId.set(routeId, feature.geometry);
+    }
+  }
+}
+
 function getStopConnectionGeometry(routeId) {
   const rid = normalizeRouteId(routeId);
-  for (const f of (state.rawStopConnections.features || [])) {
-    if (normalizeRouteId(f?.properties?.route_id) === rid) return f.geometry;
-  }
-  return null;
+  if (!rid) return null;
+  return stopConnectionGeometryByRouteId.get(rid) || null;
+}
+
+function applyVehicleFilters() {
+  const longRouteIds = new Set(
+    (state.rawStopConnections.features || [])
+      .filter((feature) => Number(feature?.properties?.max_stop_spacing_km || 0) > state.maxStopSpacingKm)
+      .map((feature) => normalizeRouteId(feature?.properties?.route_id))
+      .filter(Boolean),
+  );
+  state.vehicles = {
+    type: "FeatureCollection",
+    features: (state.rawVehicles.features || []).filter(
+      (feature) =>
+        !state.hideLongRouteVehicles ||
+        !longRouteIds.has(normalizeRouteId(feature?.properties?.route_id)),
+    ),
+  };
 }
 
 function normalizeRouteDatasets() {
+  applyVehicleFilters();
   const longRouteIds = new Set(
     (state.rawStopConnections.features || [])
       .filter((feature) => Number(feature?.properties?.max_stop_spacing_km || 0) > state.maxStopSpacingKm)
@@ -1146,15 +1131,6 @@ function normalizeRouteDatasets() {
         (!state.showTodayStopConnections || feature?.properties?.service_active_today === true) &&
         (!state.hideLongStopConnections ||
           Number(feature?.properties?.max_stop_spacing_km || 0) <= state.maxStopSpacingKm),
-    ),
-  };
-  const longRouteBases = new Set(Array.from(longRouteIds).map(routeBaseId));
-  state.vehicles = {
-    type: "FeatureCollection",
-    features: (state.rawVehicles.features || []).filter(
-      (feature) =>
-        !state.hideLongRouteVehicles ||
-        !longRouteBases.has(routeBaseId(feature?.properties?.route_id)),
     ),
   };
   if (!state.mergeRoundTrip) {
@@ -1476,7 +1452,7 @@ function createLayersIfNeeded() {
       source: "vehicles",
       layout: {
         "text-field": ["get", "vehicle_id"],
-        "text-font": ["Open Sans Regular"],
+        "text-font": ["Noto Sans Regular"],
         "text-size": 9,
         "text-offset": [0, 1.8],
         "text-anchor": "top",
@@ -1532,6 +1508,7 @@ function renderRouteList() {
     return !keyword || label.includes(keyword);
   });
 
+  const fragment = document.createDocumentFragment();
   filtered.forEach((route) => {
     const id = route.route_id;
     const item = document.createElement("label");
@@ -1562,8 +1539,9 @@ function renderRouteList() {
     label.textContent = `${name} (${route.route_id})`;
 
     item.append(checkbox, chip, label);
-    routeList.appendChild(item);
+    fragment.appendChild(item);
   });
+  routeList.appendChild(fragment);
 }
 
 function getRouteDisplayName(routeId) {
@@ -1757,18 +1735,26 @@ function buildStopPopupText(properties) {
   return lines.join("\n");
 }
 
+function rebuildStopPropertiesIndex() {
+  stopPropertiesById = new Map();
+  for (const feature of state.rawStops.features || []) {
+    const stopId = normalizeDisplayText(feature?.properties?.stop_id);
+    if (stopId && !stopPropertiesById.has(stopId)) {
+      stopPropertiesById.set(stopId, feature.properties || {});
+    }
+  }
+}
+
 function resolveStopPropertiesById(stopId, fallbackProperties) {
   const normalizedStopId = normalizeDisplayText(stopId);
   if (!normalizedStopId) {
     return fallbackProperties || {};
   }
 
-  const matchedFeature = (state.rawStops.features || []).find(
-    (feature) => normalizeDisplayText(feature?.properties?.stop_id) === normalizedStopId,
-  );
+  const matchedProperties = stopPropertiesById.get(normalizedStopId);
   return {
     ...(fallbackProperties || {}),
-    ...(matchedFeature?.properties || {}),
+    ...(matchedProperties || {}),
   };
 }
 
@@ -1958,6 +1944,19 @@ async function updateActiveGtfs() {
   await reloadAllData();
 }
 
+async function refreshVehiclesOnly() {
+  const payload = await api("/vehicles");
+  const hadVehicles = state.vehicles.features?.length > 0;
+  state.rawVehicles = payload.vehicles;
+  applyVehicleFilters();
+  map.getSource("vehicles")?.setData(state.vehicles);
+  renderVehicleSearchResults(performVehicleSearch(vehicleSearchInput?.value || ""));
+  if (!hadVehicles && !savedView) focusMapOnVehicles();
+  renderRtStatus(payload.status);
+  updateDebugOverlay();
+  return payload;
+}
+
 async function reloadAllData() {
   setGtfsLoadProgress(10, "GTFSデータを読み込み中...", "路線情報を取得しています");
   const routes = await api("/routes");
@@ -1977,8 +1976,10 @@ async function reloadAllData() {
   state.rawStopConnections = stopConnections;
   state.agencyName = agencyPayload.agency_name || "";
   state.rawVehicles = vehiclesPayload.vehicles;
-  state.vehicles = vehiclesPayload.vehicles;
-  focusMapOnVehicles();
+  rebuildStopConnectionGeometryIndex();
+  rebuildStopPropertiesIndex();
+  applyVehicleFilters();
+  if (!savedView) focusMapOnVehicles();
 
   normalizeRouteDatasets();
   rebuildVisibleRouteIds();
@@ -2082,9 +2083,8 @@ async function uploadGtfs() {
     if (gtfsUploadResult) {
       gtfsUploadResult.textContent = `${result.message} routes=${result.routes}, stops=${result.stops}`;
     }
-    await reloadAllData();
     await refreshGtfsList();
-    await updateActiveGtfs();
+    await reloadAllData();
     return result;
   } catch (err) {
     if (gtfsUploadResult) gtfsUploadResult.textContent = `失敗: ${err.message}`;
@@ -2119,7 +2119,7 @@ async function saveDatasetSettings() {
     });
     renderRtStatus(result.status);
     await refreshGtfsList();
-    await reloadAllData();
+    await refreshVehiclesOnly();
     if (datasetSettingsResult) datasetSettingsResult.textContent = "GTFSとGTFS-RT設定を保存しました。";
     datasetSettingsDialog?.close();
   } catch (err) {
@@ -2229,6 +2229,13 @@ async function deleteSelectedGtfs() {
 }
 
 function wireActions() {
+  document.querySelectorAll("dialog form").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      // Enterキーによる意図しないダイアログ送信を防ぐ
+      event.preventDefault();
+    });
+  });
+
   openDatasetSettingsBtn?.addEventListener("click", () => {
     openDatasetSettings().catch((err) => setRtStatus(`設定画面を開けませんでした: ${err.message}`, "error"));
   });
@@ -2261,16 +2268,16 @@ function wireActions() {
   });
 
   if (stopSearchInput) {
-    stopSearchInput.addEventListener("input", (event) => {
+    stopSearchInput.addEventListener("input", debounce((event) => {
       const query = event.target.value;
       const results = performStopSearch(query);
       renderStopSearchResults(results);
-    });
+    }, 150));
   }
   if (vehicleSearchInput) {
-    vehicleSearchInput.addEventListener("input", (event) => {
+    vehicleSearchInput.addEventListener("input", debounce((event) => {
       renderVehicleSearchResults(performVehicleSearch(event.target.value));
-    });
+    }, 150));
   }
 
   mapStyleSelect.value = state.baseMapStyle;
@@ -2350,7 +2357,9 @@ function wireActions() {
     hideLongRouteVehiclesToggle.checked = state.hideLongRouteVehicles;
     hideLongRouteVehiclesToggle.addEventListener("change", () => {
       state.hideLongRouteVehicles = hideLongRouteVehiclesToggle.checked;
-      refreshLongRouteFilters();
+      applyVehicleFilters();
+      map.getSource("vehicles")?.setData(state.vehicles);
+      saveUiState();
     });
   }
   const showVehicleIdsToggle = document.getElementById("showVehicleIdsToggle");
@@ -2359,6 +2368,7 @@ function wireActions() {
     showVehicleIdsToggle.addEventListener("change", () => {
       state.showVehicleIds = showVehicleIdsToggle.checked;
       saveUiState();
+      applyLayerVisibility();
     });
   }
   const showVehicleBearingToggle = document.getElementById("showVehicleBearingToggle");
@@ -2439,7 +2449,7 @@ function wireActions() {
     updateStopConnectionsWidth(event.target.value);
   });
 
-  routeSearchInput.addEventListener("input", renderRouteList);
+  routeSearchInput.addEventListener("input", debounce(renderRouteList, 150));
 
   toggleMapFullscreenBtn?.addEventListener("click", () => {
     toggleMapFullscreen();
@@ -2572,7 +2582,7 @@ function wireActions() {
 }
 
 map.on("load", async () => {
-  ensureDebugOverlay();
+  if (debugEnabled) ensureDebugOverlay();
   refreshOverlayLayers();
   wireActions();
   if (rtStatus) rtStatus.textContent = "ベースマップを表示中...";
@@ -2606,11 +2616,10 @@ map.on("load", async () => {
       const payload = await api("/vehicles");
       const hadVehicles = state.vehicles.features?.length > 0;
       state.rawVehicles = payload.vehicles;
-      normalizeRouteDatasets();
+      applyVehicleFilters();
       map.getSource("vehicles")?.setData(state.vehicles);
-      syncVehicleMarkers();
       renderVehicleSearchResults(performVehicleSearch(vehicleSearchInput?.value || ""));
-      if (!hadVehicles) focusMapOnVehicles();
+      if (!hadVehicles && !savedView) focusMapOnVehicles();
       renderRtStatus(payload.status);
       updateDebugOverlay();
     } catch (err) {

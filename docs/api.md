@@ -1,10 +1,12 @@
 # REST API 仕様書
 
-最終更新: 2026-11-01
+最終更新: 2026-11-25
 
 本書は、LineMap Engine GTFS Visual Platform が提供する HTTP REST API のエンドポイント一覧およびリクエスト／レスポンス仕様書です。
 
 ベース URL: `http://127.0.0.1:8000`
+
+CORS は `http://localhost:*` および `http://127.0.0.1:*` からのリクエストのみ許可します。
 
 ---
 
@@ -56,14 +58,15 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
 - **クエリパラメータ**:
   | パラメータ | 型 | 必須 | 既定値 | 説明 |
   |---|---|---|---|---|
-  | `gtfs_id` | `string` | 任意 | `"default"` | 登録・上書き対象の GTFS データセット ID |
+  | `gtfs_id` | `string` | 任意 | `"default"` | 登録・上書き対象の GTFS データセット ID（空白・コロン・スラッシュ・制御文字を含まず64文字以内） |
   | `gtfs_rt_url` | `string (HttpUrl)` | 任意 | `null` | GTFS-RT Vehicle Positions のエンドポイント URL |
+  | `gtfs_trip_update_url` | `string (HttpUrl)` | 任意 | `null` | GTFS-RT Trip Updates（遅延情報）のエンドポイント URL |
   | `interval_sec` | `integer` | 任意 | `10` | GTFS-RT 取得間隔秒数（5〜60秒） |
   | `vehicle_color` | `string` | 任意 | `"#e4572e"` | 車両マーカーのカラーコード |
 - **フォームデータ (Body)**:
   | フィールド | 型 | 必須 | 説明 |
   |---|---|---|---|
-  | `file` | `UploadFile` | 必須 | `.zip` 形式の GTFS ファイル |
+  | `file` | `UploadFile` | 必須 | `.zip` 形式の GTFS ファイル（上限 50MB） |
 - **レスポンス例 (200 OK)**:
   ```json
   {
@@ -76,7 +79,10 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
   ```
 - **エラーレスポンス (400 Bad Request)**:
   - ファイル拡張子が `.zip` でない場合
+  - `gtfs_id` の形式が不正な場合
   - ZIP 内に必須ファイル (`routes.txt`, `trips.txt`, `stops.txt`) が存在しない場合
+- **エラーレスポンス (413 Payload Too Large)**:
+  - ZIP ファイルが 50MB を超える場合
 
 ---
 
@@ -170,6 +176,7 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
   {
     "gtfs_id": "city_bus",
     "gtfs_rt_url": "https://api.example.com/gtfs-rt/vehiclePositions.pb",
+    "gtfs_trip_update_url": "https://api.example.com/gtfs-rt/tripUpdates.pb",
     "interval_sec": 15,
     "vehicle_color": "#33aa33"
   }
@@ -182,10 +189,12 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
     "status": {
       "url": "https://api.example.com/gtfs-rt/vehiclePositions.pb",
       "interval_sec": 15,
-      "last_success": "2026-11-01T21:00:00Z",
+      "last_update_unix": 1793529600,
+      "last_success_unix": 1793529600,
       "last_error": null,
-      "last_status_code": 200,
-      "consecutive_failures": 0,
+      "last_error_unix": null,
+      "last_http_status": null,
+      "consecutive_error_count": 0,
       "error_history": [],
       "vehicle_count": 14,
       "vehicle_color": "#33aa33"
@@ -199,6 +208,9 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
 
 > [!NOTE]
 > 複数 GTFS がアクティブな場合、各 GeoJSON のプロパティ（`route_id`, `stop_id` など）には自動的に `{gtfs_id}:` プレフィックスが付与されます。
+
+> [!NOTE]
+> 運行日でない路線も、全 trip の `shape_id` から路線形状を生成します。`shapes.txt` が無いフィードでは `/routes` の形状は生成せず、`/stop_connections` の連結線で表示します（路線形状と連結線の二重描画を避けるため）。
 
 #### `GET /routes`
 
@@ -258,11 +270,14 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
         "properties": {
           "stop_id": "city_bus:S01",
           "stop_name": "市役所前",
+          "stop_code": "S01",
+          "parent_station": "",
           "routes": ["city_bus:R01"],
           "routes_all": ["city_bus:R01", "city_bus:R02"],
-          "today_date": "20261101",
-          "today_weekday": "日",
-          "times_today": ["08:30:00", "09:00:00"],
+          "times": ["08:30:00", "09:00:00"],
+          "service_active_today": true,
+          "service_date": "2026-11-25",
+          "service_label": "2026年11月25日（水）",
           "dataset_id": "city_bus"
         },
         "geometry": {
@@ -288,10 +303,11 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
         "properties": {
           "route_id": "city_bus:R01",
           "route_color": "#0055AA",
-          "from_stop": "city_bus:S01",
-          "to_stop": "city_bus:S02",
-          "from_name": "中央駅",
-          "to_name": "市役所前",
+          "trip_id": "T0101",
+          "shape_id": "SH01",
+          "stop_count": 12,
+          "max_stop_spacing_km": 2.431,
+          "service_active_today": true,
           "dataset_id": "city_bus"
         },
         "geometry": {
@@ -340,10 +356,15 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
             "trip_id": "T0101",
             "route_id": "city_bus:R01",
             "bearing": 45.0,
+            "has_bearing": true,
+            "estimated_bearing": null,
+            "has_direction": true,
             "speed": 6.5,
             "timestamp": 1793529600,
+            "delay_seconds": 120,
             "dataset_id": "city_bus",
-            "vehicle_color": "#007acc"
+            "vehicle_color": "#007acc",
+            "vehicle_agency_name": "中央バス"
           }
         }
       ]
@@ -352,10 +373,12 @@ GTFS ZIP ファイルをアップロードして解析・保存します。
       "city_bus": {
         "url": "https://api.example.com/gtfs-rt/vehiclePositions.pb",
         "interval_sec": 10,
-        "last_success": "2026-11-01T21:00:00Z",
+        "last_update_unix": 1793529600,
+        "last_success_unix": 1793529600,
         "last_error": null,
-        "last_status_code": 200,
-        "consecutive_failures": 0,
+        "last_error_unix": null,
+        "last_http_status": null,
+        "consecutive_error_count": 0,
         "error_history": [],
         "vehicle_count": 1
       }

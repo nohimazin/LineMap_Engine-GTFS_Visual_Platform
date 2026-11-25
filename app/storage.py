@@ -1,17 +1,22 @@
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
 
+_DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "linemap.db"
+
 
 class DataStore:
-    def __init__(self, db_path: str = "data/linemap.db") -> None:
+    def __init__(self, db_path: str | Path | None = None) -> None:
         self._lock = threading.Lock()
         self._gtfs_data: dict[str, dict[str, Any]] = {}
         self._active_gtfs_ids: list[str] = []
+        self._map_data_cache: dict[str, Any] | None = None
 
-        self.db_path = Path(db_path)
+        configured_path = db_path or os.environ.get("LINEMAP_DB_PATH") or _DEFAULT_DB_PATH
+        self.db_path = Path(configured_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
         self._load_from_db()
@@ -54,20 +59,24 @@ class DataStore:
 
     def list_gtfs(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [
-                {
-                    "gtfs_id": gid,
-                    "agency_name": self._gtfs_data[gid]["agency_name"],
-                    "route_count": len(self._gtfs_data[gid]["route_catalog"]),
-                    "stop_count": len(self._gtfs_data[gid]["stops_geojson"]["features"]),
-                    "is_active": gid in self._active_gtfs_ids,
-                    "gtfs_rt_url": self._gtfs_data[gid]["gtfs_rt_config"]["gtfs_rt_url"],
-                    "gtfs_trip_update_url": self._gtfs_data[gid]["gtfs_rt_config"]["gtfs_trip_update_url"],
-                    "interval_sec": self._gtfs_data[gid]["gtfs_rt_config"]["interval_sec"],
-                    "vehicle_color": self._gtfs_data[gid]["gtfs_rt_config"]["vehicle_color"],
-                }
-                for gid in sorted(self._gtfs_data.keys())
-            ]
+            items: list[dict[str, Any]] = []
+            for gid in sorted(self._gtfs_data.keys()):
+                data = self._gtfs_data[gid]
+                config = data["gtfs_rt_config"]
+                items.append(
+                    {
+                        "gtfs_id": gid,
+                        "agency_name": data["agency_name"],
+                        "route_count": len(data["route_catalog"]),
+                        "stop_count": len(data["stops_geojson"]["features"]),
+                        "is_active": gid in self._active_gtfs_ids,
+                        "gtfs_rt_url": config["gtfs_rt_url"],
+                        "gtfs_trip_update_url": config["gtfs_trip_update_url"],
+                        "interval_sec": config["interval_sec"],
+                        "vehicle_color": config["vehicle_color"],
+                    }
+                )
+            return items
 
     def delete_gtfs(self, gtfs_id: str) -> bool:
         with self._lock:
@@ -75,8 +84,9 @@ class DataStore:
                 return False
 
             del self._gtfs_data[gtfs_id]
-            self._save_blob("gtfs_data", self._gtfs_data)
             self._active_gtfs_ids = [gid for gid in self._active_gtfs_ids if gid != gtfs_id]
+            self._map_data_cache = None
+            self._save_blob("gtfs_data", self._gtfs_data)
             self._save_blob("active_gtfs_ids", self._active_gtfs_ids)
             return True
 
@@ -95,6 +105,7 @@ class DataStore:
         vehicle_color: str = "#e4572e",
         gtfs_trip_update_url: str | None = None,
         gtfs_id: str = "default",
+        persist: bool = True,
     ) -> None:
         with self._lock:
             rt_config = {
@@ -115,9 +126,17 @@ class DataStore:
                 "source_zip_base64": source_zip_base64,
             }
             self._gtfs_data[gtfs_id] = data
-            self._save_blob("gtfs_data", self._gtfs_data)
+            self._map_data_cache = None
             if gtfs_id not in self._active_gtfs_ids:
                 self._active_gtfs_ids.append(gtfs_id)
+            if persist:
+                self._save_blob("gtfs_data", self._gtfs_data)
+                self._save_blob("active_gtfs_ids", self._active_gtfs_ids)
+
+    def flush(self) -> None:
+        """Persist the in-memory state in a single write (used for batch updates)."""
+        with self._lock:
+            self._save_blob("gtfs_data", self._gtfs_data)
             self._save_blob("active_gtfs_ids", self._active_gtfs_ids)
 
     def active_gtfs_ids(self) -> list[str]:
@@ -130,7 +149,29 @@ class DataStore:
             if invalid or not gtfs_ids:
                 raise ValueError("有効なGTFSを1つ以上指定してください。")
             self._active_gtfs_ids = list(dict.fromkeys(gtfs_ids))
+            self._map_data_cache = None
             self._save_blob("active_gtfs_ids", self._active_gtfs_ids)
+
+    def dataset_meta(self, gtfs_id: str) -> dict[str, Any] | None:
+        """Return only the lightweight metadata used by API responses."""
+        with self._lock:
+            data = self._gtfs_data.get(gtfs_id)
+            if not data:
+                return None
+            return {
+                "agency_name": data["agency_name"],
+                "gtfs_rt_config": dict(data["gtfs_rt_config"]),
+                "service_date": data["service_date"],
+                "source_zip_base64": data["source_zip_base64"],
+            }
+
+    def trip_to_route(self, gtfs_id: str) -> dict[str, str]:
+        """Return the trip→route mapping without copying it (read-only use)."""
+        with self._lock:
+            data = self._gtfs_data.get(gtfs_id)
+            if not data:
+                return {}
+            return data["trip_to_route"]
 
     def gtfs_data(self, gtfs_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -151,6 +192,9 @@ class DataStore:
 
     def active_map_data(self) -> dict[str, Any]:
         with self._lock:
+            if self._map_data_cache is not None:
+                return self._map_data_cache
+
             routes, stops, connections, catalog = [], [], [], []
             for gid in self._active_gtfs_ids:
                 data = self._gtfs_data[gid]
@@ -160,8 +204,8 @@ class DataStore:
                     (data["stops_geojson"], stops),
                     (data["stop_connections_geojson"], connections),
                 ):
-                    for feature in collection.get("features", []):
-                        props = dict(feature.get("properties", {}))
+                    for feature in collection["features"]:
+                        props = dict(feature["properties"])
                         if props.get("stop_id"):
                             props["stop_id"] = prefix + str(props["stop_id"])
                         for key in ("route_id",):
@@ -173,8 +217,8 @@ class DataStore:
                             props["routes_all"] = [prefix + str(value) for value in props["routes_all"]]
                         props["dataset_id"] = gid
                         target.append({
-                            "type": feature.get("type", "Feature"),
-                            "geometry": feature.get("geometry"),
+                            "type": feature["type"],
+                            "geometry": feature["geometry"],
                             "properties": props,
                         })
                 for item in data["route_catalog"]:
@@ -182,13 +226,15 @@ class DataStore:
                     item["route_id"] = prefix + str(item["route_id"])
                     item["dataset_id"] = gid
                     catalog.append(item)
-            return {
+            result = {
                 "routes": {"type": "FeatureCollection", "features": routes},
                 "stops": {"type": "FeatureCollection", "features": stops},
                 "stop_connections": {"type": "FeatureCollection", "features": connections},
                 "route_catalog": catalog,
                 "active_gtfs_ids": list(self._active_gtfs_ids),
             }
+            self._map_data_cache = result
+            return result
 
     def update_gtfs_rt_config(self, gtfs_id: str, gtfs_rt_url: str | None, interval_sec: int, vehicle_color: str, gtfs_trip_update_url: str | None = None) -> None:
         with self._lock:

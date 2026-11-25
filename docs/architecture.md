@@ -1,6 +1,6 @@
 # システム構成・アーキテクチャ
 
-最終更新: 2026-11-01
+最終更新: 2026-11-25
 
 本書は、LineMap Engine GTFS Visual Platform の全体構成、各モジュール責務、データフロー、およびデータベース仕様を記述したシステム構成書です。
 
@@ -62,8 +62,9 @@ LineMap_Engine-GTFS_Visual_Platform/
 │  ├─ __init__.py
 │  ├─ main.py                   # API 定義、ルーティング、ライフサイクル管理
 │  ├─ gtfs.py                   # GTFS ZIP 解析、GeoJSON 生成、時刻・路線判定
-│  ├─ rt.py                     # GTFS-RT 車両位置取得、protobuf 解析、状態管理
-│  └─ storage.py                # DataStore (メモリ上管理 + SQLite blobs 永続化)
+│  ├─ rt.py                     # GTFS-RT 車両位置・TripUpdate 取得、protobuf 解析、状態管理
+│  ├─ storage.py                # DataStore (メモリ上管理 + SQLite blobs 永続化)
+│  └─ namespace.py              # GTFS ID 名前空間ユーティリティ
 ├─ static/                      # フロントエンド静的アセット
 │  ├─ index.html                # メイン UI 構造、設定モーダル、各種コントロール
 │  ├─ app.js                    # MapLibre レイヤー制御、API 通信、表示切替、検索
@@ -81,9 +82,12 @@ LineMap_Engine-GTFS_Visual_Platform/
 │  ├─ gtfs_perf.py              # GTFS 解析パフォーマンス測定
 │  └─ rt_validate.py            # GTFS / GTFS-RT 通信検証
 ├─ tests/                       # テストコード
-│  ├─ test_rt.py                # GTFS-RT gzip 展開 / protobuf パースの pytest
+│  ├─ test_gtfs.py              # GTFS 解析・路線形状・時刻生成の pytest
+│  ├─ test_storage.py           # DataStore のキャッシュ・永続化の pytest
+│  ├─ test_rt.py                # GTFS-RT gzip / protobuf / TripUpdate の pytest
 │  ├─ test_vehicle_route_ids.py # 車両 route_id 名前空間プレフィックスの pytest
 │  ├─ test_route_merge.py       # 往復路線統合判定テスト
+│  ├─ fixtures/                 # テスト用フィクスチャ
 │  └─ test_stop_search.html     # 停留所検索のブラウザ検証用 HTML
 ├─ requirements.txt             # Python 依存ライブラリ一覧
 └─ README.md                    # プロジェクトトップ説明書・クイックスタート
@@ -97,10 +101,11 @@ LineMap_Engine-GTFS_Visual_Platform/
 
 | モジュール | 主な役割 |
 |---|---|
-| `main.py` | FastAPI アプリケーション定義、CORS/キャッシュ無効化ミドルウェア設定、各 REST API エンドポイントの実装、アプリケーション起動・終了時の RT ポーリングタスク（lifespan）管理。 |
-| `gtfs.py` | アップロードされた GTFS ZIP の解析。CSV エンコーディング判別（UTF-8, UTF-8 BOM, CP932, Shift_JIS）、サブディレクトリ探索、`shapes.txt` または `stop_times.txt` からの線分生成、停留所連結線の計算、今日の運行便抽出、GeoJSON 出力。 |
-| `rt.py` | `RealtimeVehicleService` クラスを提供。GTFS-RT Vehicle Positions（Protocol Buffers）の定期取得、gzip レスポンスの自動展開、緯度経度の妥当性検証、trip_id から route_id の解決、直近エラー履歴の保持。 |
-| `storage.py` | `DataStore` クラスを提供。スレッドセーフ（`threading.Lock`）に複数 GTFS データセットをメモリ上に保持し、SQLite (`data/linemap.db`) の `blobs` テーブルへ JSON シリアライズして永続化。アクティブ GTFS の GeoJSON 統合およびプレフィックス付与。 |
+| `main.py` | FastAPI アプリケーション定義、CORS（localhost / 127.0.0.1 のみ許可）/キャッシュ無効化ミドルウェア設定、各 REST API エンドポイントの実装、GTFS 解析・DB 保存の `asyncio.to_thread` 化、アプリケーション起動・終了時の RT ポーリングタスク（lifespan）管理。 |
+| `gtfs.py` | アップロードされた GTFS ZIP の解析。CSV エンコーディング判別（UTF-8, UTF-8 BOM, CP932, Shift_JIS）、サブディレクトリ探索、`shapes.txt` または `stop_times.txt` からの線分生成、停留所連結線の計算、今日の運行便抽出、GeoJSON 出力。全 trip の `shape_id` から路線形状を生成。`shapes.txt` が無いフィードでは路線形状を生成せず、描画は停留所連結線レイヤーに任せる。 |
+| `rt.py` | `RealtimeVehicleService` クラスを提供。GTFS-RT Vehicle Positions / Trip Updates（Protocol Buffers）の定期取得、gzip レスポンスの自動展開、生データ・展開後データのサイズ上限、緯度経度の妥当性検証、trip_id から route_id の解決、停留所別遅延の解決、直近エラー履歴の保持。 |
+| `storage.py` | `DataStore` クラスを提供。スレッドセーフ（`threading.Lock`）に複数 GTFS データセットをメモリ上に保持し、SQLite (`data/linemap.db`) の `blobs` テーブルへ JSON シリアライズして永続化。アクティブ GTFS の GeoJSON 統合およびプレフィックス付与。統合結果のキャッシュ、軽量アクセサ、`persist=False` + `flush()` による一括保存に対応。 |
+| `namespace.py` | GTFS-RT の `route_id` に `{gtfs_id}:` プレフィックスを付与する共通ユーティリティ。 |
 
 ### 3.2 フロントエンド (`static/`)
 
@@ -129,14 +134,14 @@ sequenceDiagram
 
     User->>UI: ZIPファイル選択 & アップロード
     UI->>API: POST /upload?gtfs_id=...&interval_sec=...
-    API->>Parser: parse_gtfs_zip(raw_zip)
+    API->>Parser: asyncio.to_thread(parse_gtfs_zip, raw_zip)
     Parser-->>API: GeoJSON (routes, stops, connections), catalog, trip_to_route
-    API->>Store: update_gtfs(...)
+    API->>Store: asyncio.to_thread(update_gtfs, ...)
     Store->>DB: INSERT INTO blobs ('gtfs_data', 'active_gtfs_ids')
     API-->>UI: 登録完了レスポンス (件数メタデータ)
     UI->>API: GET /routes, /stops, /stop_connections, /route_catalog
     API->>Store: active_map_data()
-    Store-->>API: gtfs_id プレフィックスを付与した統合 GeoJSON
+    Store-->>API: gtfs_id プレフィックスを付与した統合 GeoJSON（キャッシュ）
     API-->>UI: 描画用データ返却
     UI->>User: 地図上に描画
 ```
@@ -162,9 +167,11 @@ sequenceDiagram
 
     Loop->>Remote: GET VehiclePositions.pb (timeout: 8s)
     Remote-->>Loop: HTTP 200 (protobuf / gzip)
-    Loop->>Loop: gzip展開 & protobuf解析 & 座標検証
+    Loop->>Remote: GET TripUpdates.pb (任意・失敗時は車両位置を継続)
+    Remote-->>Loop: HTTP 200 (protobuf / gzip)
+    Loop->>Loop: gzip展開 & protobuf解析 & 座標検証 & サイズ上限チェック
     Loop->>Store: trip_to_route 辞書を参照して route_id 補完
-    Loop->>Loop: 成功時刻・エラー履歴を更新
+    Loop->>Loop: 成功時刻・エラー履歴・停留所別遅延を更新
 
     Client->>FastAPI: GET /vehicles (10秒ごと等)
     FastAPI->>Loop: 各 active GTFS の vehicles() & status() 取得
@@ -204,9 +211,12 @@ CREATE TABLE IF NOT EXISTS blobs (
        ],
        "gtfs_rt_config": {
          "gtfs_rt_url": "https://example.com/vehiclePositions.pb",
+         "gtfs_trip_update_url": "https://example.com/tripUpdates.pb",
          "interval_sec": 10,
          "vehicle_color": "#e4572e"
-       }
+       },
+       "service_date": "2026-11-25",
+       "source_zip_base64": "<元のGTFS ZIP (Base64)>"
      }
    }
    ```
@@ -224,8 +234,11 @@ MapLibre GL JS に登録される主なソースとレイヤーは以下の順�
 
 ```text
 [最前面]
-  │  ▲ 車両シンボル・HTMLマーカー (`vehicles-symbol` / DOM マーカー)
-  │  │  - GTFS-RT 車両位置、進行方向 (bearing)、事業者別色分け
+  │  ▲ 車両矢印 (`vehicles-arrow`) / 車両ID (`vehicles-symbol`)
+  │  │  - GTFS-RT 車両位置、進行方向 (bearing / estimated_bearing)、事業者別色分け
+  │  │
+  │  ● 車両サークル (`vehicles-circle`)
+  │  │  - 矢印表示時は透過し、方向情報が無い車両のみ表示
   │  │
   │  ● 停留所サークル (`stops-circle`)
   │  │  - 停留所ポイント（半径・白枠）、複数GTFS同一地点統合ポップアップ

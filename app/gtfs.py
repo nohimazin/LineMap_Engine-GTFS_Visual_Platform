@@ -329,9 +329,9 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
         stop_names[stop_id] = stop_name or stop_desc or stop_code or _resolve_stop_display_name(stop_id)
         stop_codes[stop_id] = stop_code
         stop_parent_station[stop_id] = parent_station
+    del stops_rows
 
     routes: dict[str, dict[str, str]] = {}
-    trip_to_shape: dict[str, str] = {}
     for row in routes_rows:
         route_id = row.get("route_id", "").strip()
         if not route_id:
@@ -343,11 +343,13 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
             "route_color": _normalize_color(row.get("route_color"), route_id),
             "route_text_color": row.get("route_text_color", "").strip(),
         }
+    del routes_rows, calendar_rows, calendar_date_rows
 
     trip_to_route: dict[str, str] = {}
     trip_to_route_all: dict[str, str] = {}
     trip_to_shape_all: dict[str, str] = {}
-    shape_to_route: dict[str, str] = {}
+    # 運行日でない路線も形状を描画できるよう、全tripから shape -> routes を作る
+    shape_to_routes: dict[str, set[str]] = defaultdict(set)
     for row in trips_rows:
         trip_id = row.get("trip_id", "").strip()
         route_id = row.get("route_id", "").strip()
@@ -356,16 +358,16 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
             trip_to_route_all[trip_id] = route_id
         if trip_id and shape_id:
             trip_to_shape_all[trip_id] = shape_id
+        if shape_id and route_id:
+            shape_to_routes[shape_id].add(route_id)
         if active_service_ids is not None and row.get("service_id", "").strip() not in active_service_ids:
             continue
         if trip_id and route_id:
             trip_to_route[trip_id] = route_id
-        if trip_id and shape_id:
-            trip_to_shape[trip_id] = shape_id
-        if shape_id and route_id and shape_id not in shape_to_route:
-            shape_to_route[shape_id] = route_id
+    del trips_rows
 
     trip_stop_times: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    trip_stop_times_map: dict[tuple[str, int], str] = {}  # (trip_id, stop_sequence) -> arrival/departure time
     for row in stop_times_rows:
         trip_id = row.get("trip_id", "").strip()
         stop_id = row.get("stop_id", "").strip()
@@ -377,6 +379,10 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
         except ValueError:
             sequence_value = 0
         trip_stop_times[trip_id].append((sequence_value, stop_id))
+        arrival_time = row.get("arrival_time", "").strip() or row.get("departure_time", "").strip()
+        if arrival_time:
+            trip_stop_times_map[(trip_id, sequence_value)] = arrival_time
+    del stop_times_rows
 
     shape_points: dict[str, list[tuple[float, float, int]]] = defaultdict(list)
     for row in shapes_rows:
@@ -393,16 +399,19 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
         except ValueError:
             continue
         shape_points[shape_id].append((lon_f, lat_f, seq_i))
+    del shapes_rows
 
     route_lines: dict[str, list[list[list[float]]]] = defaultdict(list)
+    shape_lines: dict[str, list[list[float]]] = {}
     for shape_id, pts in shape_points.items():
-        route_id = shape_to_route.get(shape_id)
-        if not route_id:
-            continue
         sorted_pts = sorted(pts, key=lambda p: p[2])
         line = [[p[0], p[1]] for p in sorted_pts]
-        if len(line) >= 2:
+        if len(line) < 2:
+            continue
+        shape_lines[shape_id] = line
+        for route_id in shape_to_routes.get(shape_id, ()):
             route_lines[route_id].append(line)
+    del shape_points, shape_to_routes
 
     stop_connection_features: list[dict[str, Any]] = []
     generated_connection_indexes: dict[tuple[str, str, tuple[str, ...]], int] = {}
@@ -416,7 +425,7 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
         if not route_id:
             continue
 
-        shape_line = [[lon, lat] for lon, lat, _ in sorted(shape_points.get(shape_id, []), key=lambda p: p[2])] if shape_id else []
+        shape_line = shape_lines.get(shape_id, [])
 
         ordered_stops = []
         for sequence_value, stop_id in sorted(stop_items, key=lambda item: item[0]):
@@ -427,11 +436,6 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
 
         if len(ordered_stops) < 2:
             continue
-
-        max_stop_spacing_km = max(
-            _distance_km(ordered_stops[index][2], ordered_stops[index + 1][2])
-            for index in range(len(ordered_stops) - 1)
-        )
 
         stop_id_sequence = tuple(stop_id for _, stop_id, _ in ordered_stops)
         dedup_shape_key = shape_id if shape_id else "stops"
@@ -444,6 +448,11 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
                 existing_properties["service_active_today"] or service_active_today
             )
             continue
+
+        max_stop_spacing_km = max(
+            _distance_km(ordered_stops[index][2], ordered_stops[index + 1][2])
+            for index in range(len(ordered_stops) - 1)
+        )
 
         connection_coordinates: list[list[float]] = []
         if len(shape_line) >= 2:
@@ -490,6 +499,9 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
         )
         generated_connection_indexes[connection_key] = len(stop_connection_features) - 1
 
+    # 路線形状は shapes.txt 由来のものだけを使う。
+    # shapes.txt が無いフィードでは停留所連結線レイヤーが線形を担うため、
+    # ここで連結線を路線形状に流用すると二重描画になる。
     route_features: list[dict[str, Any]] = []
     route_catalog: list[dict[str, Any]] = []
     for route_id, route in routes.items():
@@ -520,21 +532,12 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
             )
 
     stop_features: list[dict[str, Any]] = []
-    
+
     # 停留所ごとの通過路線・発時刻を辞書で事前計算
     stop_to_routes: dict[str, set[str]] = defaultdict(set)
     stop_to_all_routes: dict[str, set[str]] = defaultdict(set)
     stop_to_times: dict[str, set[str]] = defaultdict(set)
-    
-    # Trip -> Stop時刻マッピングを事前構築（効率改善）
-    trip_stop_times_map: dict[tuple[str, str], str] = {}  # (trip_id, stop_id) -> arrival_time
-    for row in stop_times_rows:
-        trip_id = row.get("trip_id", "").strip()
-        stop_id = row.get("stop_id", "").strip()
-        arrival_time = row.get("arrival_time", "").strip()
-        if trip_id and stop_id and arrival_time:
-            trip_stop_times_map[(trip_id, stop_id)] = arrival_time
-    
+
     for trip_id, stop_times in trip_stop_times.items():
         all_route_id = trip_to_route_all.get(trip_id, "")
         route_id = trip_to_route.get(trip_id, "")
@@ -545,11 +548,12 @@ def parse_gtfs_zip(raw_zip: bytes) -> dict[str, Any]:
             continue
         for sequence, stop_id in stop_times:
             stop_to_routes[stop_id].add(route_id)
-            # 時刻を取得
-            arrival_time = trip_stop_times_map.get((trip_id, stop_id))
+            arrival_time = trip_stop_times_map.get((trip_id, sequence))
             if arrival_time:
                 stop_to_times[stop_id].add(arrival_time)
-    
+
+    del trip_stop_times, trip_stop_times_map, trip_stop_items
+
     for stop_id, coord in stop_coords.items():
         stop_features.append(
             {

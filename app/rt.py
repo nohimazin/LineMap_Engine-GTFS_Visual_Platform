@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+import io
 import math
 import time
 from typing import Any
@@ -7,7 +8,7 @@ from typing import Any
 import httpx
 from google.transit import gtfs_realtime_pb2
 
-MAX_GZIP_PAYLOAD_SIZE = 25 * 1024 * 1024  # 25MB limit to prevent decompression bombs
+MAX_FEED_PAYLOAD_SIZE = 25 * 1024 * 1024  # 25MB limit to prevent decompression bombs
 
 
 class RealtimeVehicleService:
@@ -24,10 +25,10 @@ class RealtimeVehicleService:
         self._consecutive_error_count: int = 0
         self._error_history: list[dict[str, Any]] = []
         # 車両の移動方向推測用
-        self._vehicle_bearing_base: dict[str, tuple[float, float]] = {}   # 方位計算の基準位置
-        self._vehicle_estimated_bearing: dict[str, float] = {}            # 最新の推測方位
-        self._vehicle_last_ts: dict[str, int] = {}                        # 最終測位時刻 (unix)
-        self._vehicle_last_seen_poll: dict[str, int] = {}                  # 最終検出ポーリング番号
+        self._vehicle_bearing_base: dict[Any, tuple[float, float]] = {}   # 方位計算の基準位置
+        self._vehicle_estimated_bearing: dict[Any, float] = {}            # 最新の推測方位
+        self._vehicle_last_ts: dict[Any, int] = {}                        # 最終測位時刻 (unix)
+        self._vehicle_last_seen_poll: dict[Any, int] = {}                  # 最終検出ポーリング番号
         self._poll_index: int = 0
 
     def _record_error(self, message: str, http_status: int | None = None) -> None:
@@ -59,7 +60,6 @@ class RealtimeVehicleService:
     @staticmethod
     def _compute_heading(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         """2点間の移動方向を方位角（度, 0=北, 時計回り）で返す。"""
-        import math
         dlat = math.radians(lat2 - lat1)
         dlon = math.radians(lon2 - lon1)
         lat1r = math.radians(lat1)
@@ -72,7 +72,6 @@ class RealtimeVehicleService:
     @staticmethod
     def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         """2点間の距離をメートルで返す（Haversine formula）。"""
-        import math
         r = 6371000.0
         phi1 = math.radians(lat1)
         phi2 = math.radians(lat2)
@@ -91,8 +90,11 @@ class RealtimeVehicleService:
             self._last_http_status = None
             self._consecutive_error_count = 0
             self._error_history = []
-            self._vehicle_prev_pos = {}
+            self._vehicle_bearing_base = {}
             self._vehicle_estimated_bearing = {}
+            self._vehicle_last_ts = {}
+            self._vehicle_last_seen_poll = {}
+            self._poll_index = 0
         if interval_sec is not None:
             self._interval_sec = max(5, min(interval_sec, 60))
         self._vehicles = {"type": "FeatureCollection", "features": []}
@@ -111,15 +113,22 @@ class RealtimeVehicleService:
                 vehicle_payload = response.content
                 trip_payload = None
                 if self._trip_update_url:
-                    trip_response = await client.get(self._trip_update_url)
-                    trip_response.raise_for_status()
-                    trip_payload = trip_response.content
+                    # TripUpdate は補助情報。取得失敗しても車両位置は表示する。
+                    try:
+                        trip_response = await client.get(self._trip_update_url)
+                        trip_response.raise_for_status()
+                        trip_payload = trip_response.content
+                    except Exception:  # noqa: BLE001
+                        trip_payload = None
 
             def parse_feed(payload: bytes) -> gtfs_realtime_pb2.FeedMessage:
+                if len(payload) > MAX_FEED_PAYLOAD_SIZE:
+                    raise ValueError("GTFS-RT payload exceeds maximum allowed size.")
                 if payload[:2] == b"\x1f\x8b":
-                    if len(payload) > MAX_GZIP_PAYLOAD_SIZE:
-                        raise ValueError("GTFS-RT payload exceeds maximum allowed size.")
-                    payload = gzip.decompress(payload)
+                    with gzip.GzipFile(fileobj=io.BytesIO(payload)) as archive:
+                        payload = archive.read(MAX_FEED_PAYLOAD_SIZE + 1)
+                    if len(payload) > MAX_FEED_PAYLOAD_SIZE:
+                        raise ValueError("GTFS-RT decompressed payload exceeds maximum allowed size.")
                 result = gtfs_realtime_pb2.FeedMessage()
                 result.ParseFromString(payload)
                 return result
@@ -149,7 +158,6 @@ class RealtimeVehicleService:
 
             self._poll_index += 1
             features: list[dict[str, Any]] = []
-            current_vehicle_ids: set[str] = set()
             for entity in feed.entity:
                 if not entity.HasField("vehicle"):
                     continue
@@ -182,15 +190,18 @@ class RealtimeVehicleService:
                 delays = trip_delays.get(trip_id)
                 if delays:
                     current_stop_sequence = vehicle.current_stop_sequence if vehicle.HasField("current_stop_sequence") else None
-                    if current_stop_sequence in delays:
+                    if current_stop_sequence is None:
+                        delay_seconds = delays[min(delays)]
+                    elif current_stop_sequence in delays:
                         delay_seconds = delays[current_stop_sequence]
                     else:
-                        delay_seconds = next(iter(delays.values()))
+                        # 現在停留所の遅延が無い場合は、通過済みで最も近い停留所の遅延を使う
+                        earlier = [sequence for sequence in delays if sequence <= current_stop_sequence]
+                        delay_seconds = delays[max(earlier)] if earlier else delays[min(delays)]
 
                 # 移動方向の推測（Haversine でメートル換算 + 移動距離の累積）
                 estimated_bearing: float | None = None
                 track_key = None
-                vehicle_key_type = "v" if vehicle_id else None
                 if vehicle_id:
                     track_key = ("v", vehicle_id)
                 elif vehicle.HasField("trip") and vehicle.trip.trip_id:
@@ -203,16 +214,12 @@ class RealtimeVehicleService:
 
                 # 測位時刻の鮮度チェック（90秒より古いデータは推定に使わない）
                 ts = vehicle.timestamp if vehicle.HasField("timestamp") else None
-                # VehiclePosition には timestamp が無い場合もあるので position.timestamp を優先
-                if ts is None and vehicle.HasField("timestamp"):
-                    ts = vehicle.timestamp
                 stale = False
                 now_unix = int(time.time())
                 if ts is not None and (now_unix - int(ts)) > 90:
                     stale = True
 
                 if track_key is not None:
-                    current_vehicle_ids.add(track_key)
                     self._vehicle_last_seen_poll[track_key] = self._poll_index
                     base = self._vehicle_bearing_base.get(track_key)
                     last_ts = self._vehicle_last_ts.get(track_key)

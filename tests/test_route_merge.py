@@ -9,7 +9,7 @@ project_root = Path(__file__).parent.parent
 
 
 def load_test_cases() -> list[dict]:
-    test_cases_path = project_root / "data" / "route_merge_testcases.json"
+    test_cases_path = project_root / "tests" / "fixtures" / "route_merge_testcases.json"
     if not test_cases_path.exists():
         return []
     with test_cases_path.open(encoding="utf-8") as file:

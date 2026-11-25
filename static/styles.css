@@ -146,18 +146,6 @@ body {
   flex: 0 0 auto;
 }
 
-.vehicle-marker {
-  width: 16px;
-  height: 16px;
-  display: block;
-  border: 2px solid #ffffff;
-  border-radius: 50%;
-  background: #e4572e;
-  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.45);
-  cursor: pointer;
-  pointer-events: auto;
-}
-
 .load-progress {
   margin-top: 8px;
 }
@@ -268,10 +256,6 @@ select {
   height: 36px;
   padding: 2px;
   cursor: pointer;
-}
-
-.vehicle-marker[hidden] {
-  display: none;
 }
 
 button {

@@ -11,7 +11,7 @@ GTFS（静的データ）と GTFS-RT（リアルタイム車両位置）を読�
 - **GTFS ZIP 解析 & 描画**:
   - ZIP 内のサブフォルダーに配置された GTFS ファイルの自動探索
   - UTF-8 / UTF-8 BOM / CP932 / Shift_JIS エンコーディングに自動対応
-  - 路線形状（`shapes.txt`）の描画、および shape が存在しない場合の停留所連結線フォールバック
+  - 路線形状（`shapes.txt`）の描画（shape が無いフィードでは停留所連結線レイヤーで表示）
   - `route_color` による路線色設定と、未設定時の自動色決定
 - **複数 GTFS の同時登録・表示**:
   - `gtfs_id` 単位でのデータセット登録・同時表示切替・削除
@@ -20,6 +20,7 @@ GTFS（静的データ）と GTFS-RT（リアルタイム車両位置）を読�
   - データセット別の車両マーカー色設定
 - **GTFS-RT リアルタイム車両追跡**:
   - Vehicle Positions（Protocol Buffers / gzip 圧縮対応）の定期取得
+  - Trip Updates による停留所ごとの遅延情報取得（取得失敗時も車両位置は継続表示）
   - 車両の位置、方位、速度、系統名、遅延状況のポップアップ表示
   - データセット単位の取得間隔（5〜60秒）設定と通信エラー履歴管理
 - **高度な表示制御 & 検索**:
@@ -54,8 +55,9 @@ LineMap_Engine-GTFS_Visual_Platform/
 ├─ app/                         # バックエンドアプリケーション
 │  ├─ main.py                   # FastAPI アプリ、API 定義、ライフサイクル管理
 │  ├─ gtfs.py                   # GTFS ZIP 解析、GeoJSON 生成、運行日判定
-│  ├─ rt.py                     # GTFS-RT 車両位置取得・状態管理
+│  ├─ rt.py                     # GTFS-RT 車両位置・TripUpdate 取得
 │  ├─ storage.py                # DataStore (SQLite 永続化 & メモリ管理)
+│  ├─ namespace.py              # GTFS ID 名前空間ユーティリティ
 │  └─ __init__.py
 ├─ static/                      # フロントエンド静的ファイル
 │  ├─ index.html                # メイン画面 HTML
@@ -74,9 +76,12 @@ LineMap_Engine-GTFS_Visual_Platform/
 │  ├─ gtfs_perf.py              # GTFS 解析処理性能測定
 │  └─ rt_validate.py            # GTFS-RT 車両データ検証
 ├─ tests/                       # テストコード
-│  ├─ test_rt.py                # GTFS-RT gzip 展開 / パーステスト
+│  ├─ test_gtfs.py              # GTFS 解析・路線形状・時刻生成テスト
+│  ├─ test_storage.py           # DataStore のキャッシュ・永続化テスト
+│  ├─ test_rt.py                # GTFS-RT gzip 展開 / パース / 遅延テスト
 │  ├─ test_vehicle_route_ids.py # 車両 route_id 名前空間テスト
 │  ├─ test_route_merge.py       # 往復路線統合判定テスト
+│  ├─ fixtures/                 # テスト用フィクスチャ
 │  └─ test_stop_search.html     # 停留所検索のブラウザ手動検証ページ
 ├─ requirements.txt             # Python パッケージ依存関係
 └─ README.md                    # 本書
@@ -123,9 +128,9 @@ pip install -r requirements.txt
 
 ### 1. GTFS データの登録
 1. 画面左パネルの「GTFSアップロード」をクリックします。
-2. GTFS の `.zip` ファイルを選択し、データセット名（`GTFS ID`）を入力します。
-3. （任意）GTFS-RT Vehicle Positions の URL、更新間隔、車両マーカー色を指定します。
-4. 「アップロード」を実行すると、解析処理完了後に自動で地図へ描画されます。
+2. GTFS の `.zip` ファイルを選択し、データセット名（`GTFS ID`）を入力します（空白・コロン・スラッシュ・制御文字を含まず64文字以内）。
+3. （任意）GTFS-RT Vehicle Positions の URL、Trip Updates の URL、更新間隔、車両マーカー色を指定します。
+4. 「アップロード」を実行すると、解析処理完了後に自動で地図へ描画されます。ZIP ファイルの上限は 50MB です。
 
 ### 2. 複数 GTFS の表示と切替
 - 左パネル「GTFS / GTFS-RT設定」の一覧から、チェックボックスで同時表示対象を切り替えられます。
@@ -164,7 +169,7 @@ pip install -r requirements.txt
 仮想環境の `pytest` を使用してユニットテストを実行します。
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_rt.py tests/test_vehicle_route_ids.py
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 ブラウザ上のレイヤー切替描画性能を測定する場合は、ブラウザ開発者ツールのコンソールで以下を実行できます。

@@ -198,6 +198,7 @@
             <h3>GTFSデータ</h3>
             <p class="hint">表示するGTFSにチェックを入れてください。</p>
             <div id="gtfsList" class="gtfs-list" role="group" aria-label="使用するGTFS"></div>
+            <p id="gtfsSelectResult" class="hint" role="status"></p>
             <button id="openGtfsUploadBtn" class="secondary-button" type="button">新規GTFSをアップロード</button>
           </section>
           <section id="gtfsDetailSection" class="settings-section is-hidden">
@@ -229,7 +230,7 @@
         </div>
 
         <div class="settings-dialog-actions">
-          <button id="cancelDatasetSettingsBtn" class="secondary-button" type="button">保存して閉じる</button>
+          <button id="cancelDatasetSettingsBtn" class="secondary-button" type="button">閉じる</button>
           <button id="saveDatasetSettingsBtn" type="button">このGTFSの設定を保存</button>
         </div>
       </form>
@@ -283,6 +284,6 @@
 
     <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
     <script src="/static/performance-monitor.js?v=20260502f"></script>
-    <script src="/static/app.js?v=20261105-loop-merge-fix"></script>
+    <script src="/static/app.js?v=20261125-maintenance-fix"></script>
   </body>
 </html>
