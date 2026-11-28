@@ -10,7 +10,7 @@ function readSavedJson(key, fallback) {
 
 const savedView = readSavedJson("linemap:view", null);
 const savedState = readSavedJson("linemap:state", {});
-const UI_BUILD_VERSION = "2026-11-25-maintenance-fix";
+const UI_BUILD_VERSION = "2026-11-28-vehicle-arrow-fix";
 const BASEMAP_STYLES = {
   liberty: "https://tiles.openfreemap.org/styles/liberty",
   bright: "https://tiles.openfreemap.org/styles/bright",
@@ -666,6 +666,12 @@ function applyLayerVisibility() {
     map.setLayoutProperty("vehicles-symbol", "visibility", state.showVehicles ? "visible" : "none");
     map.setLayoutProperty("vehicles-symbol", "text-field", state.showVehicleIds ? ["get", "vehicle_id"] : "");
   }
+  // 矢印を表示できるか（= 円形マーカーを隠してよいか）の条件。
+  // 円形マーカーと矢印で同じ条件を使わないと、両方とも非表示になって縁だけが残る。
+  const hasEstimatedBearing = ["!=", ["to-number", ["get", "estimated_bearing"], -1], -1];
+  const hasDirection = state.showEstimatedBearing
+    ? ["any", ["coalesce", ["get", "has_bearing"], false], hasEstimatedBearing]
+    : ["coalesce", ["get", "has_bearing"], false];
   if (map.getLayer("vehicles-arrow")) {
     const rotation = state.showEstimatedBearing
       ? ["case",
@@ -673,19 +679,17 @@ function applyLayerVisibility() {
           ["coalesce", ["get", "estimated_bearing"], ["get", "bearing"], 0],
           ["coalesce", ["get", "bearing"], 0]]
       : ["coalesce", ["get", "bearing"], 0];
-    const opacity = state.showEstimatedBearing
-      ? ["case", ["any", ["coalesce", ["get", "has_bearing"], false], ["!=", ["get", "estimated_bearing"], null]], 1, 0]
-      : ["case", ["coalesce", ["get", "has_bearing"], false], 1, 0];
     map.setLayoutProperty("vehicles-arrow", "icon-rotate", rotation);
-    map.setPaintProperty("vehicles-arrow", "icon-opacity", opacity);
+    map.setPaintProperty("vehicles-arrow", "icon-opacity", ["case", hasDirection, 1, 0]);
     map.setLayoutProperty("vehicles-arrow", "visibility", (state.showVehicles && state.showVehicleArrow) ? "visible" : "none");
   }
   if (map.getLayer("vehicles-circle")) {
     map.setLayoutProperty("vehicles-circle", "visibility", state.showVehicles ? "visible" : "none");
-    const circleOpacity = state.showVehicleArrow
-      ? ["case", ["any", ["coalesce", ["get", "has_bearing"], false], ["!=", ["get", "estimated_bearing"], null]], 0, 0.95]
-      : 0.95;
+    // circle-opacity は塗りにしか効かず、白い縁は circle-stroke-opacity で別途消す必要がある。
+    const circleOpacity = state.showVehicleArrow ? ["case", hasDirection, 0, 0.95] : 0.95;
+    const circleStrokeOpacity = state.showVehicleArrow ? ["case", hasDirection, 0, 1] : 1;
     map.setPaintProperty("vehicles-circle", "circle-opacity", circleOpacity);
+    map.setPaintProperty("vehicles-circle", "circle-stroke-opacity", circleStrokeOpacity);
   }
   updateDebugOverlay();
 }
